@@ -41,8 +41,8 @@ SHEET_TOOLS = {
     "propose_datasets": {"file": "F1"},
 }
 REGION_TOOLS = {
-    "profile_region": {"region": "F1"},
-    "sample_data": {"region": "F1"},
+    "profile_region": {"file": "F1", "ref": "F1"},
+    "sample_data": {"file": "F1", "ref": "F1"},
 }
 
 
@@ -83,9 +83,22 @@ class TestEveryKind:
         assert FORMAT_IN_MESSAGE.get(kind, kind) in result["error"]
 
     @pytest.mark.parametrize("tool", list(REGION_TOOLS))
-    def test_a_region_tool_refuses_without_an_internal_error(self, tmp_path, kind, tool):
+    def test_a_region_tool_reads_the_whole_file(self, tmp_path, kind, tool):
         result = _call(_tools(tmp_path, *FILES[kind]), tool, REGION_TOOLS[tool])
-        assert "error" in result and "internal error" not in result["error"]
+        assert "error" not in result
+        assert result["text"].startswith("F1 (") and "Item" in result["text"]
+        assert "pen" in result["text"]
+
+    @pytest.mark.parametrize("tool", list(REGION_TOOLS))
+    def test_a_region_tool_refuses_a_region_id_on_a_table_file(self, tmp_path, kind, tool):
+        given = {**REGION_TOOLS[tool], "ref": "F1.S1.R1"}
+        result = _call(_tools(tmp_path, *FILES[kind]), tool, given)
+        assert "no regions" in result["error"] and "'F1'" in result["error"]
+
+    def test_a_full_profile_counts_every_row(self, tmp_path, kind):
+        text = _tools(tmp_path, *FILES[kind]).profile_region("F1", "F1")["text"]
+        rows = {"json": 2, "jsonl": 2, "parquet": 1}.get(kind, 3)
+        assert f"{rows} data rows" in text and "basis all rows" in text
 
     def test_the_file_can_be_found_by_position_id_or_name(self, tmp_path, kind):
         tools = _tools(tmp_path, *FILES[kind])
@@ -104,9 +117,12 @@ class TestEveryKind:
 
 
 class TestBrokenTableFiles:
-    @pytest.mark.parametrize("tool", ["workbook_map", "ml_candidates"])
+    @pytest.mark.parametrize(
+        "tool", ["workbook_map", "ml_candidates", "profile_region", "sample_data"]
+    )
     def test_a_latin1_csv_registers_and_reads_as_a_clean_error(self, tmp_path, tool):
-        result = getattr(_tools(tmp_path, "s.csv", LATIN1), tool)("F1")
+        fn = getattr(_tools(tmp_path, "s.csv", LATIN1), tool)
+        result = fn("F1", "F1") if tool in REGION_TOOLS else fn("F1")
         assert "internal error" not in result["error"] and "save it as UTF-8" in result["error"]
 
     def test_a_latin1_csv_is_never_an_exception(self, tmp_path):

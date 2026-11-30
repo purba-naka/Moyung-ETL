@@ -251,6 +251,12 @@ class JobTools:
             )
         return fid, f
 
+    @staticmethod
+    def _whole_file(fid: str, f: TableFile, ref: str) -> None:
+        """A table file is one table: its only `ref` is its own file id."""
+        if ref.upper() not in ("", fid):
+            raise StateError(f"{fid} is a {f.format} file with no regions; give ref {fid!r}")
+
     def _version(self) -> int:
         h = self._state.history
         return h.current.number if h else 0
@@ -612,9 +618,13 @@ class JobTools:
         sheet_regions. Gives type, range, nulls.
         depth `full` reads all rows as a pipeline would and adds mean, median, quartiles,
         outlier candidates, top values, duplicate rows and key candidates, with the file hash
-        and time of the profile."""
-        fid, wb = self._book(file)
-        return encode.profile_region(wb, fid, ref, offset, budget, depth)
+        and time of the profile. For a CSV, Parquet or JSON file, `ref` = the file id (F2) and
+        the profile is always `full`."""
+        fid, f = self._file(file)
+        if isinstance(f, TableFile):
+            self._whole_file(fid, f, ref)
+            return tables.profile_table_file(f, fid, offset, budget)
+        return encode.profile_region(f, fid, ref, offset, budget, depth)
 
     @_tool
     def sample_data(
@@ -635,8 +645,11 @@ class JobTools:
         sheet_regions) picked by a strategy: head, tail,
         head_tail, random (+ seed), stratified (+ column), where (+ a condition like "amt" < 0),
         nulls (+ column), duplicates. `where` is a DuckDB SQL condition; quote column names with
-        double quotes. To test a guess before writing a step."""
-        fid, wb = self._book(file)
+        double quotes. To test a guess before writing a step. For a CSV, Parquet or JSON file,
+        `ref` = the file id (F2)."""
+        fid, wb = self._file(file)
+        if isinstance(wb, TableFile):
+            self._whole_file(fid, wb, ref)
         return tables.sample_data(wb, fid, ref, strategy, n, seed, column, where, offset, budget)
 
     @_tool
