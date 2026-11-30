@@ -69,25 +69,7 @@ def _load_side(
     return "profiled"
 
 
-def profile_full(wb: Workbook, file_id: str, ref: str, offset: int, budget: int) -> dict:
-    label, _, region, _ = _region(wb, file_id, ref)
-    con = connect()
-    try:
-        table = load_region(wb, file_id, ref, con)
-        prof = profile_table(con, table)
-    finally:
-        con.close()
-    when = _stamp()
-    head = (
-        f"{label} {_box(region.box)}: {prof['rows']} data rows, {len(prof['columns'])} columns, "
-        f"duplicate rows {prof['duplicate_rows']}, basis all rows, sha {wb.sha256[:12]}, at {when}"
-        + (
-            f"; total rows {_rows(sorted(region.total_rows), 6)} included in these numbers "
-            "(a pipeline reads them as data too)"
-            if region.total_rows
-            else ""
-        )
-    )
+def _profile_body(head: str, prof: dict, offset: int, budget: int) -> dict:
     keys = prof["key_candidates"]
     if prof["rows"]:
         head += "; key candidates: " + (
@@ -99,6 +81,46 @@ def profile_full(wb: Workbook, file_id: str, ref: str, offset: int, budget: int)
     return _fit(head, body, offset, budget)
 
 
+def profile_table_file(tf: TableFile, file_id: str, offset: int, budget: int) -> dict:
+    """`profile_region` depth full for a whole CSV, Parquet or JSON file, read the way a source
+    of that kind reads it (the CSV delimiter is detected)."""
+    _paging(offset)
+    _check_budget(budget)
+    con = connect(read_paths=[tf.path])
+    try:
+        prof = profile_table(con, _load_side(tf, file_id, "", con))
+    finally:
+        con.close()
+    head = (
+        f"{_side_label(tf, file_id, '')}: {prof['rows']} data rows, {len(prof['columns'])} "
+        f"columns, duplicate rows {prof['duplicate_rows']}, basis all rows, "
+        f"sha {tf.sha256[:12]}, at {_stamp()}"
+    )
+    return _profile_body(head, prof, offset, budget)
+
+
+def profile_full(wb: Workbook, file_id: str, ref: str, offset: int, budget: int) -> dict:
+    label, _, region, _ = _region(wb, file_id, ref)
+    con = connect()
+    try:
+        table = load_region(wb, file_id, ref, con)
+        prof = profile_table(con, table)
+    finally:
+        con.close()
+    head = (
+        f"{label} {_box(region.box)}: {prof['rows']} data rows, {len(prof['columns'])} columns, "
+        f"duplicate rows {prof['duplicate_rows']}, basis all rows, sha {wb.sha256[:12]}, "
+        f"at {_stamp()}"
+        + (
+            f"; total rows {_rows(sorted(region.total_rows), 6)} included in these numbers "
+            "(a pipeline reads them as data too)"
+            if region.total_rows
+            else ""
+        )
+    )
+    return _profile_body(head, prof, offset, budget)
+
+
 def _cell(v: object) -> str:
     if v is None:
         return ""
@@ -108,7 +130,7 @@ def _cell(v: object) -> str:
 
 
 def sample_data(
-    wb: Workbook,
+    wb: Workbook | TableFile,
     file_id: str,
     ref: str,
     strategy: str = "head",
@@ -126,24 +148,28 @@ def sample_data(
     stratified (up to n rows per value of `column`; the first line lists group sizes),
     where (rows where the condition `where` is true, such as `"amount" < 0`; same rules as the
     filter step), nulls (rows where `column` is empty), duplicates (rows that occur more than
-    once). `n` is rows (1-1000; per group for stratified). A strategy the table cannot serve
+    once). `n` is rows (1-1000; per group for stratified). `wb` may be a CSV, Parquet or JSON
+    file, read whole as a source of that kind reads it. A strategy the table cannot serve
     is an error. Rows are read as a pipeline reads them; lines are `a|b|c` under the column
     names. The first line says what was picked, how many rows matched, the file hash and time.
     `budget` caps the text in chars; `offset` continues a page of rows.
     """
     _paging(offset)
     _check_budget(budget)
-    label, _, region, _ = _region(wb, file_id, ref)
-    con = connect()
+    if isinstance(wb, TableFile):
+        label = _side_label(wb, file_id, ref)
+    else:
+        name, _, region, _ = _region(wb, file_id, ref)
+        label = f"{name} {_box(region.box)}"
+    con = connect(read_paths=[wb.path] if isinstance(wb, TableFile) else ())
     try:
-        table = load_region(wb, file_id, ref, con)
+        table = _load_side(wb, file_id, ref, con)
         got = sample_table(con, table, strategy, n, seed, column or None, where or None)
     except NodeError as e:
         raise WorkbookError(str(e)) from None
     finally:
         con.close()
-    when = _stamp()
-    head = f"{label} {_box(region.box)}: {got['basis']}, sha {wb.sha256[:12]}, at {when}"
+    head = f"{label}: {got['basis']}, sha {wb.sha256[:12]}, at {_stamp()}"
     if "groups" in got:
         sizes = ",".join(f"{_name(k)}:{v}" for k, v in got["groups"].items())
         head += f"; group sizes {few(sizes.split(','), 12)}"
