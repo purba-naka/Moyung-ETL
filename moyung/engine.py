@@ -104,6 +104,7 @@ class NodeStat(_Report):
     seconds: float
     note: str = ""
     schema_out: tuple[str, ...] = ()
+    facts: dict[str, int] = {}
 
 
 class OutputStat(_Report):
@@ -743,6 +744,7 @@ def _run_steps(
                 seconds=round(time.perf_counter() - t0, 4),
                 schema_out=_schema_tuple(actual),
                 note=n.why_rows_change() if rows != rows_in else "",
+                facts=n.facts(inputs, rows_in, rows),  # type: ignore[arg-type]
             )
         )
 
