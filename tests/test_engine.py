@@ -869,3 +869,18 @@ def test_a_failed_publish_keeps_every_old_output(book, tmp_path) -> None:
     assert "no file was replaced" in rep.issues[0].message
     assert (tmp_path / "one.parquet").read_bytes() == b"old"
     assert not list(tmp_path.glob("*.bak")) and not list(tmp_path.glob("*.part"))
+
+
+def test_outputs_and_checks_report_how_long_they_took(tmp_path) -> None:
+    src = tmp_path / "t.csv"
+    src.write_text("id,qty\n1,2\n2,3\n", encoding="utf-8")
+    spec = _spec(
+        sources={"t": {"kind": "csv", "file_role": "t"}},
+        outputs={"o": {"input": "t", "format": "parquet"}},
+        checks={"c": {"kind": "row_count", "table": "t", "min": 1}},
+    )
+    rep = run(spec, {"t": str(src)}, tmp_path / "out")
+    assert rep.status == "ok"
+    assert rep.outputs[0].seconds > 0
+    assert rep.checks[0].seconds > 0
+    assert "seconds" in json.loads(rep.model_dump_json())["checks"][0]

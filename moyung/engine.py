@@ -92,6 +92,7 @@ class OutputStat(_Report):
     rows: int
     columns: int
     sha256: str = ""
+    seconds: float = 0.0
 
 
 class NodeRows(_Report):
@@ -1008,6 +1009,7 @@ def _write_outputs(
         if schema:
             st.warnings.extend(_data_warnings(con, out.input, schema, where))
         fmt = "PARQUET" if out.format == "parquet" else "CSV, HEADER"
+        t0 = time.perf_counter()
         try:
             parts.append((tmp, final))
             dest = sql_text(tmp.as_posix())
@@ -1023,5 +1025,6 @@ def _write_outputs(
                 rows=st.rows(out.input),
                 columns=len(schema or ()),
                 sha256=sha256_file(tmp),
+                seconds=round(time.perf_counter() - t0, 4),
             )
         )

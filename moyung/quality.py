@@ -33,6 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
+from time import perf_counter
 from typing import Annotated, Any, Literal
 
 import duckdb
@@ -227,6 +228,7 @@ class CheckResult(_Model):
     passed: bool
     bad_rows: int
     message: str
+    seconds: float = 0.0
 
 
 class _Bad(Exception):
@@ -630,6 +632,7 @@ def run_checks(
     for name, c in checks.items():
         if any(t not in schemas for t in tables_of(c)):
             continue
+        t0 = perf_counter()
         try:
             plan = _PLANS[c.kind](c, schemas)
             rows = con.execute(plan.sql, plan.params).fetchall()
@@ -648,6 +651,7 @@ def run_checks(
                 passed=bad == 0,
                 bad_rows=bad,
                 message="" if bad == 0 else message,
+                seconds=round(perf_counter() - t0, 4),
             )
         )
     return results, broken
