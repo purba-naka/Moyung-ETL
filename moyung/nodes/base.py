@@ -299,10 +299,20 @@ def infer(n: Node, inputs: list[Schema]) -> Schema:
 MEMORY_LIMIT = "4GB"
 
 
+def _env_memory_limit() -> str:
+    return os.environ.get("MOYUNG_MEMORY_LIMIT", "").strip() or MEMORY_LIMIT
+
+
+def _temp_dir() -> Path:
+    """Where a run connection may spill when it goes over its memory limit."""
+    env = os.environ.get("MOYUNG_TEMP_DIR", "").strip()
+    return Path(env) if env else Path.home() / ".moyung" / "duckdb-tmp"
+
+
 def connect(
     write_dir: Path | None = None,
     read_paths: Sequence[Path] = (),
-    memory_limit: str = MEMORY_LIMIT,
+    memory_limit: str | None = None,
 ) -> duckdb.DuckDBPyConnection:
     """A fresh in-memory duckdb that cannot touch files or the network.
 
@@ -314,11 +324,21 @@ def connect(
     `..` paths, siblings and a later SET are refused). Every relation of one run must come
     from the same connection.
 
-    `memory_limit` caps what one expression or join can take from the host; going over it is a
-    duckdb error, which a run reports as an issue.
+    `memory_limit` (default: env `MOYUNG_MEMORY_LIMIT`, else 4GB) caps what one expression or
+    join can take from the host; past it duckdb spills to `temp_directory` (env
+    `MOYUNG_TEMP_DIR`, else `~/.moyung/duckdb-tmp`) or reports an error. Env `MOYUNG_THREADS`
+    sets the worker threads.
     """
     con = duckdb.connect()
-    con.execute(f"SET memory_limit={sql_text(memory_limit)}")
+    con.execute(f"SET memory_limit={sql_text(memory_limit or _env_memory_limit())}")
+    if (threads := os.environ.get("MOYUNG_THREADS", "").strip()).isdigit() and int(threads) > 0:
+        con.execute(f"SET threads={int(threads)}")
+    try:
+        tmp = _temp_dir()
+        tmp.mkdir(parents=True, exist_ok=True)
+        con.execute(f"SET temp_directory={sql_text(tmp.resolve().as_posix())}")
+    except OSError:
+        pass  # keep duckdb's default spill location
     if write_dir is not None:
         path = write_dir.resolve().as_posix().replace("'", "''")
         con.execute(f"SET allowed_directories=['{path}']")

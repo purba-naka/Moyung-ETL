@@ -141,3 +141,44 @@ def test_head_lines_equals_full_split(tmp_path, raw, skip):
     assert (sum(bool(x.strip()) for x in rest) <= 1) == (
         sum(bool(x.strip()) for x in every[skip:]) <= 1
     )
+
+
+def test_run_connection_memory_threads_temp_settings(tmp_path, monkeypatch):
+    from moyung.nodes.base import connect
+
+    monkeypatch.setenv("MOYUNG_MEMORY_LIMIT", "512MB")
+    monkeypatch.setenv("MOYUNG_THREADS", "2")
+    monkeypatch.setenv("MOYUNG_TEMP_DIR", str(tmp_path / "spill"))
+    con = connect()
+    get = lambda k: con.execute(f"SELECT current_setting('{k}')").fetchone()[0]  # noqa: E731
+    assert get("threads") == 2
+    assert get("memory_limit").startswith("488")
+    assert get("temp_directory").replace("\\", "/").endswith("spill")
+    assert get("enable_external_access") is False
+    assert (tmp_path / "spill").is_dir()
+    con.close()
+
+
+def test_run_connection_defaults(monkeypatch):
+    from moyung.nodes.base import connect
+
+    monkeypatch.delenv("MOYUNG_MEMORY_LIMIT", raising=False)
+    con = connect()
+    assert con.execute("SELECT current_setting('memory_limit')").fetchone()[0].startswith("3.7")
+    monkeypatch.setenv("MOYUNG_MEMORY_LIMIT", "1GB")
+    con = connect()
+    assert con.execute("SELECT current_setting('memory_limit')").fetchone()[0].startswith("953")
+    con.close()
+
+
+def test_run_connection_spills_instead_of_failing(tmp_path, monkeypatch):
+    from moyung.nodes.base import connect
+
+    monkeypatch.setenv("MOYUNG_TEMP_DIR", str(tmp_path / "s"))
+    monkeypatch.setenv("MOYUNG_THREADS", "1")
+    con = connect(memory_limit="300MB", write_dir=tmp_path)
+    (n,) = con.execute(
+        "SELECT count(*) FROM (SELECT i, random() r FROM range(3000000) t(i) ORDER BY r)"
+    ).fetchone()
+    assert n == 3000000
+    con.close()
