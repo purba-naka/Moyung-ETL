@@ -884,3 +884,23 @@ def test_outputs_and_checks_report_how_long_they_took(tmp_path) -> None:
     assert rep.outputs[0].seconds > 0
     assert rep.checks[0].seconds > 0
     assert "seconds" in json.loads(rep.model_dump_json())["checks"][0]
+
+
+def test_unpivot_reports_how_many_empty_cells_it_dropped(tmp_path) -> None:
+    src = tmp_path / "t.csv"
+    src.write_text("id,a,b\n1,10,\n2,,20\n3,30,31\n4,,\n", encoding="utf-8")
+    cfg = {"keep": ["id"], "columns": ["a", "b"]}
+    base = {
+        "sources": {"t": {"kind": "csv", "file_role": "t"}},
+        "steps": [{"id": "long", "node": "unpivot", "inputs": ["t"], "config": cfg}],
+    }
+    rep = run(_spec(**base), {"t": str(src)}, tmp_path / "o1")
+    long = next(n for n in rep.nodes if n.id == "long")
+    assert long.facts == {"value_columns": 2, "potential_rows": 8, "nulls_dropped": 4}
+    assert (long.rows_in, long.rows_out) == (4, 4)
+    base["steps"][0]["config"] = {**cfg, "drop_nulls": False}
+    kept = run(_spec(**base), {"t": str(src)}, tmp_path / "o2")
+    long = next(n for n in kept.nodes if n.id == "long")
+    assert long.facts == {"value_columns": 2, "potential_rows": 8} and long.rows_out == 8
+    plain = next(n for n in rep.nodes if n.id == "t")
+    assert plain.facts == {}

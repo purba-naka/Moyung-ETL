@@ -196,6 +196,14 @@ class Unpivot(Node):
         by_name = {c.name: c.type for c in schema}
         return picked, common_type([by_name[c] for c in picked], cfg.value_type), by_name
 
+    def facts(self, inputs: list[Schema], rows_in: int, rows_out: int) -> dict[str, int]:
+        picked, _, _ = self._plan(inputs[0])
+        potential = rows_in * len(picked)
+        facts = {"value_columns": len(picked), "potential_rows": potential}
+        if self.config.drop_nulls:
+            facts["nulls_dropped"] = max(0, potential - rows_out)
+        return facts
+
     def why_rows_change(self) -> str:
         return "one row per value column" + (
             "; empty values give no row" if self.config.drop_nulls else ""

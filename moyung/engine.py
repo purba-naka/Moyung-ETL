@@ -73,6 +73,27 @@ class Issue(_Report):
     message: str
 
 
+class Suggestion(_Report):
+    """A fix a person can apply: `set_region_end` (params: end) on a source, `add_drop_rows`
+    (params: input, column, drop_regex) in front of an output."""
+
+    action: Literal["set_region_end", "add_drop_rows"]
+    params: dict[str, str | int] = {}
+
+
+class Notice(_Report):
+    """A warning in a form a UI can translate and act on. `text` is the same English message
+    that is in `RunReport.warnings`; `code` names the case, `node` the source or output it is
+    about, `params` the numbers."""
+
+    code: str
+    where: str
+    node: str
+    text: str
+    params: dict[str, str | int] = {}
+    suggestion: Suggestion | None = None
+
+
 class NodeStat(_Report):
     id: str
     kind: Literal["source", "step", "ml"]
@@ -83,6 +104,7 @@ class NodeStat(_Report):
     seconds: float
     note: str = ""
     schema_out: tuple[str, ...] = ()
+    facts: dict[str, int] = {}
 
 
 class OutputStat(_Report):
@@ -120,6 +142,8 @@ class RunSummary(_Report):
     outputs: tuple[OutputStat, ...] = ()
     drift: str = ""
     blocked: tuple[str, ...] = ()
+    warnings: int = 0
+    lost: int = 0
 
 
 _SUMMARY_NODES = 100
@@ -227,6 +251,7 @@ class RunReport(_Report):
     spec_sha256: str = ""
     engine_version: str = ""
     blocked: dict[str, tuple[str, ...]] = {}
+    notices: tuple[Notice, ...] = ()
 
     def summary(self, at: str) -> RunSummary:
         """The run as one history line (`at` is now, UTC, given by the caller)."""
@@ -248,6 +273,8 @@ class RunReport(_Report):
             ),
             outputs=self.outputs,
             blocked=tuple(self.blocked),
+            warnings=len(self.warnings),
+            lost=len(self.verify.lost) if self.verify else 0,
         )
 
     def text(self, full: bool = True) -> str:
@@ -296,10 +323,16 @@ class RunReport(_Report):
 class _State:
     issues: list[Issue] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    notices: list[Notice] = field(default_factory=list)
     schemas: dict[str, Schema] = field(default_factory=dict)
     stats: list[NodeStat] = field(default_factory=list)
     cut: int = 0
     failed_checks: dict[str, str] = field(default_factory=dict)
+
+    def notice(self, notices: list[Notice]) -> None:
+        for n in notices:
+            self.warnings.append(n.text)
+            self.notices.append(n)
 
     def rows(self, name: str) -> int:
         """Rows of a source or step that ran: the one place a count lives is its NodeStat."""
@@ -390,32 +423,74 @@ def _open_role(role: str, files: dict[str, FileInput], st: _State, where: str) -
         return None
 
 
-def _read_warnings(source: Source, locs: list[Location], where: str) -> list[str]:
+def _read_warnings(source: Source, locs: list[Location], where: str) -> list[Notice]:
     """Things a read got through but the author should know about."""
-    found: list[str] = []
+    node = where.split(".", 1)[-1]
+    found: list[Notice] = []
     if errors := sum(loc.errors for loc in locs):
         found.append(
-            f"{where}: {errors} cell(s) hold an Excel error (#DIV/0!, #N/A ...) and are "
-            f"read as empty; fix them in the workbook, or use fill_missing after the read"
+            Notice(
+                code="excel_errors",
+                where=where,
+                node=node,
+                params={"cells": errors},
+                text=(
+                    f"{where}: {errors} cell(s) hold an Excel error (#DIV/0!, #N/A ...) and are "
+                    f"read as empty; fix them in the workbook, or use fill_missing after the read"
+                ),
+            )
         )
     for loc in locs:
         if loc.data_in_header is not None:
             found.append(
-                f"{where}: header_rows {source.region.header_rows} reaches row "
-                f"{loc.data_in_header + 1} of sheet {loc.sheet!r}, which sheet_regions sees "
-                "as data, so data values became column names; check header_rows"
+                Notice(
+                    code="header_in_data",
+                    where=where,
+                    node=node,
+                    params={
+                        "header_rows": source.region.header_rows,
+                        "row": loc.data_in_header + 1,
+                        "sheet": loc.sheet,
+                    },
+                    text=(
+                        f"{where}: header_rows {source.region.header_rows} reaches row "
+                        f"{loc.data_in_header + 1} of sheet {loc.sheet!r}, which sheet_regions "
+                        "sees as data, so data values became column names; check header_rows"
+                    ),
+                )
             )
             break
     if merged := sum(loc.merged for loc in locs):
         found.append(
-            f"{where}: {merged} merged cell(s) span several data rows; only the first row of "
-            "each holds the value and the rest read as empty. Use fill_down on that column"
+            Notice(
+                code="merged_cells",
+                where=where,
+                node=node,
+                params={"cells": merged},
+                text=(
+                    f"{where}: {merged} merged cell(s) span several data rows; only the first row "
+                    "of each holds the value and the rest read as empty. Use fill_down on that "
+                    "column"
+                ),
+            )
         )
     if (below := sum(loc.below for loc in locs)) > 0:
+        gap = source.region.blank_gap
         found.append(
-            f"{where}: {below} more filled row(s) lie below the table after "
-            f"{source.region.blank_gap} empty row(s), such as a grand total; "
-            f"they are not read. A larger end (until_blank_rows(N)) reads them."
+            Notice(
+                code="source_rows_unread",
+                where=where,
+                node=node,
+                params={"unread_rows": below, "blank_gap": gap},
+                suggestion=Suggestion(
+                    action="set_region_end", params={"end": f"until_blank_rows({gap + 1})"}
+                ),
+                text=(
+                    f"{where}: {below} more filled row(s) lie below the table after "
+                    f"{gap} empty row(s), such as a grand total; "
+                    f"they are not read. A larger end (until_blank_rows(N)) reads them."
+                ),
+            )
         )
     return found
 
@@ -452,7 +527,7 @@ def _load_sources(
         schema = schema_of(rel)
         st.schemas[name] = schema
         _check_columns(source, schema, st, where)
-        st.warnings.extend(_read_warnings(source, locs, where))
+        st.notice(_read_warnings(source, locs, where))
         st.stats.append(
             NodeStat(
                 id=name,
@@ -669,6 +744,7 @@ def _run_steps(
                 seconds=round(time.perf_counter() - t0, 4),
                 schema_out=_schema_tuple(actual),
                 note=n.why_rows_change() if rows != rows_in else "",
+                facts=n.facts(inputs, rows_in, rows),  # type: ignore[arg-type]
             )
         )
 
@@ -838,9 +914,10 @@ def _publish(parts: list[tuple[Path, Path]], st: _State) -> None:
 
 
 def _data_warnings(
-    con: duckdb.DuckDBPyConnection, table: str, schema: Schema, where: str
-) -> list[str]:
-    """A total row left in, or NaN in a number column: one query per output."""
+    con: duckdb.DuckDBPyConnection, table: str, schema: Schema, where: str, source: str
+) -> list[Notice]:
+    """A total row left in, or NaN in a number column: one query per output. `source` is the
+    table the output reads (a suggested drop_rows step goes in front of the output)."""
     label = next((c.name for c in schema if c.type == "VARCHAR"), None)
     floats = [c.name for c in schema if c.type in ("DOUBLE", "FLOAT")]
     parts = [f"count(*) FILTER (isnan({quote(c)}))" for c in floats]
@@ -851,16 +928,37 @@ def _data_warnings(
     row = con.execute(
         f"SELECT {', '.join(parts)} FROM {quote(table)}", [TOTAL_LABEL] if label else []
     ).fetchall()[0]
+    node = where.split(".", 1)[-1]
     out = [
-        f"{where}: column {c!r} has {n} NaN values (text like 'NaN' cast to DOUBLE); "
-        "filter or fix them"
+        Notice(
+            code="nan_values",
+            where=where,
+            node=node,
+            params={"column": c, "values": n},
+            text=(
+                f"{where}: column {c!r} has {n} NaN values (text like 'NaN' cast to DOUBLE); "
+                "filter or fix them"
+            ),
+        )
         for c, n in zip(floats, row, strict=False)
         if n
     ]
     if label and row[-1]:
         out.append(
-            f"{where}: {row[-1]} row(s) with a total label in {label!r}; add a drop_rows step "
-            "with drop_regex to remove them"
+            Notice(
+                code="output_total_label",
+                where=where,
+                node=node,
+                params={"rows": row[-1], "column": label},
+                suggestion=Suggestion(
+                    action="add_drop_rows",
+                    params={"input": source, "column": label, "drop_regex": TOTAL_LABEL},
+                ),
+                text=(
+                    f"{where}: {row[-1]} row(s) with a total label in {label!r}; add a drop_rows "
+                    "step with drop_regex to remove them"
+                ),
+            )
         )
     return out
 
@@ -968,6 +1066,7 @@ def run(
         blocked={} if failed else blocked,
         issues=st.done(),
         warnings=tuple(st.warnings),
+        notices=tuple(st.notices),
         nodes=tuple(st.stats),
         outputs=() if failed else tuple(outputs),
         checks=tuple(results),
@@ -1007,7 +1106,7 @@ def _write_outputs(
                 "past 2^53); cast it to BIGINT or DECIMAL first"
             )
         if schema:
-            st.warnings.extend(_data_warnings(con, out.input, schema, where))
+            st.notice(_data_warnings(con, out.input, schema, where, out.input))
         fmt = "PARQUET" if out.format == "parquet" else "CSV, HEADER"
         t0 = time.perf_counter()
         try:
