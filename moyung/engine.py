@@ -632,14 +632,22 @@ def _run_steps(
                 st.warnings.append(f"{where}: skipped because {lost!r} did not come out")
             continue
         t0 = time.perf_counter()
-        try:
-            inferred = infer(n, inputs)  # type: ignore[arg-type]
-        except NodeError as e:
-            st.issue(where, str(e))
-            continue
-        st.schemas[step.id] = inferred
+        skip_infer = run_nodes and os.environ.get("MOYUNG_RUN_SKIP_INFER") == "1"
+        inferred = None
+        if not skip_infer:
+            try:
+                inferred = infer(n, inputs)  # type: ignore[arg-type]
+            except NodeError as e:
+                st.issue(where, str(e))
+                continue
+            st.schemas[step.id] = inferred
         if not run_nodes:
             continue
+        if skip_infer:
+            # opt-in: the schema is read off the table the node built; the check that the
+            # node kept its promise (infer_schema == run) and the errors infer_schema raises
+            # before running are given up.
+            st.schemas[step.id] = ()  # so `_explain` can see the step; replaced below
         try:
             rels = [con.table(i) for i in step.inputs]
             n.run(rels).create(step.id)
@@ -648,7 +656,9 @@ def _run_steps(
             del st.schemas[step.id]
             continue
         actual = schema_of(con.table(step.id))
-        if actual != inferred:
+        if skip_infer:
+            st.schemas[step.id] = actual
+        elif actual != inferred:
             st.issue(
                 where,
                 f"internal: {step.node} promised {[(c.name, c.type) for c in inferred]} but "

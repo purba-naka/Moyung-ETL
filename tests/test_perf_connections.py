@@ -239,3 +239,37 @@ def test_rebind_describe_same_errors(tmp_path, monkeypatch):
         monkeypatch.setenv("MOYUNG_REBIND_DESCRIBE", v)
         msgs.append(rebind(spec, {"c": str(f)}).text())
     assert msgs[0] == msgs[1]
+
+
+def test_run_skip_infer_flag_same_output_and_fewer_binds(tmp_path, monkeypatch):
+    from moyung import engine
+    from moyung.engine import run
+
+    f = tmp_path / "c.csv"
+    f.write_text("qty\n-20\n1\n2\n")
+    spec = _spec(5)
+    outs, calls = {}, {}
+    for flag in ("0", "1"):
+        monkeypatch.setenv("MOYUNG_RUN_SKIP_INFER", flag)
+        n = []
+        real = engine.infer
+        monkeypatch.setattr(engine, "infer", lambda *a, _r=real, _n=n: (_n.append(1), _r(*a))[1])
+        d = tmp_path / f"o{flag}"
+        rep = run(spec, {"c": str(f)}, d)
+        assert rep.status == "ok", rep.issues
+        outs[flag], calls[flag] = (d / "o.csv").read_bytes(), len(n)
+        monkeypatch.setattr(engine, "infer", real)
+    assert outs["0"] == outs["1"]
+    assert calls["0"] == 5 and calls["1"] == 0
+
+
+def test_default_run_still_guards_schema_drift(tmp_path, monkeypatch):
+    from moyung import engine
+    from moyung.nodes.base import Column
+
+    monkeypatch.delenv("MOYUNG_RUN_SKIP_INFER", raising=False)
+    f = tmp_path / "c.csv"
+    f.write_text("qty\n1\n")
+    monkeypatch.setattr(engine, "infer", lambda n, ins: (Column("qty", "VARCHAR"),))
+    rep = engine.run(_spec(1), {"c": str(f)}, tmp_path / "o")
+    assert rep.status == "failed" and "this is a bug in the node" in rep.issues[0].message
