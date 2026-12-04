@@ -16,6 +16,7 @@ so a column that turned from numbers into text is caught here, before a run fail
 
 from __future__ import annotations
 
+import os
 from typing import Literal
 
 import duckdb
@@ -26,6 +27,7 @@ from moyung.inspect.encode import a1, few
 from moyung.nodes.base import NodeError, quote, schema_of
 from moyung.nodes.source import (
     Location,
+    describe_table_file,
     expect_hits,
     expect_label,
     locate_all,
@@ -281,9 +283,11 @@ def _bind_table(
         )
     try:
         tf = as_table_file(files[role], source.kind)
-        rel = read_table_file(tf, source, con, name)
-        schema = schema_of(rel)
-        rows = _count(con, name)
+        if os.environ.get("MOYUNG_REBIND_DESCRIBE") == "0":
+            schema = schema_of(read_table_file(tf, source, con, name))
+            rows = _count(con, name)
+        else:
+            schema, rows = describe_table_file(tf, source, con)
     except (TableFileError, NodeError, duckdb.Error, TypeError) as e:
         return SourceBind(
             status="missing",

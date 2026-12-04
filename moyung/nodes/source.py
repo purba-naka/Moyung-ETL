@@ -19,7 +19,7 @@ import duckdb
 
 from moyung.inspect.encode import column_names, few, text_key
 from moyung.inspect.regions import Region, SheetGrid, detect_regions
-from moyung.nodes.base import NodeError, Relation, quote, sql_text
+from moyung.nodes.base import Column, NodeError, Relation, Schema, quote, sql_text
 from moyung.tablefile import TableFile
 from moyung.workbook import Workbook
 
@@ -406,6 +406,11 @@ _CSV_TYPES = {
 _WIDEN_TO_BIGINT = {"TINYINT", "SMALLINT", "INTEGER", "UTINYINT", "USMALLINT", "UINTEGER"}
 _WIDEN_TO_DOUBLE = {"FLOAT"}
 _TO_TEXT = {"JSON"}
+_TARGET = (
+    {k: "BIGINT" for k in _WIDEN_TO_BIGINT}
+    | {k: "DOUBLE" for k in _WIDEN_TO_DOUBLE}
+    | {k: "VARCHAR" for k in _TO_TEXT}
+)
 
 
 def read_table_file(
@@ -414,7 +419,38 @@ def read_table_file(
     """Load a CSV, Parquet, JSON (an array of objects) or JSONL file as table `name`. Column
     types are the engine's: narrow integers read as BIGINT and FLOAT as DOUBLE, so a check or
     `expect_columns` means the same for every kind of source."""
+    reader, sniff = _reader_sql(tf, source)
+    try:
+        if sniff:
+            _refuse_dropped_lines(con, tf, sniff)
+        return _create_table(con, name, reader)
+    except duckdb.Error as e:
+        raise table_file_error(e, tf) from None
+
+
+def describe_table_file(
+    tf: TableFile, source: Source, con: duckdb.DuckDBPyConnection
+) -> tuple[Schema, int]:
+    """The columns (as `read_table_file` would type them) and row count of a table file,
+    without loading it into a table. Same checks and errors as `read_table_file`."""
+    reader, sniff = _reader_sql(tf, source)
+    try:
+        if sniff:
+            _refuse_dropped_lines(con, tf, sniff)
+        columns = tuple(
+            Column(row[0], _TARGET.get(row[1], row[1]))
+            for row in con.execute(f"DESCRIBE SELECT * FROM {reader}").fetchall()
+        )
+        rows = con.execute(f"SELECT count(*) FROM {reader}").fetchone()[0]
+        return columns, rows
+    except duckdb.Error as e:
+        raise table_file_error(e, tf) from None
+
+
+def _reader_sql(tf: TableFile, source: Source) -> tuple[str, str | None]:
+    """The duckdb reader expression for a table file, and the sniff query for a csv."""
     path = sql_text(tf.path.as_posix())
+    sniff = None
     if tf.format == "parquet":
         reader = f"read_parquet({path})"
     elif tf.format == "json":
@@ -433,12 +469,8 @@ def read_table_file(
             options += f", types = {{{pairs}}}"
         header = "true" if source.header else "false"
         reader = f"read_csv({path}, header = {header}{options})"
-    try:
-        if tf.format == "csv":
-            _refuse_dropped_lines(con, tf, f"sniff_csv({path}, header = {header}{options})")
-        return _create_table(con, name, reader)
-    except duckdb.Error as e:
-        raise table_file_error(e, tf) from None
+        sniff = f"sniff_csv({path}, header = {header}{options})"
+    return reader, sniff
 
 
 _NOT_UTF8 = re.compile(r"CSV Error on Line: (\d+)(?s:.*?)Invalid unicode")
@@ -516,15 +548,7 @@ def _create_table(con: duckdb.DuckDBPyConnection, name: str, reader: str) -> Rel
     described = con.execute(f"DESCRIBE SELECT * FROM {reader}").fetchall()
     columns = []
     for column, kind in ((row[0], row[1]) for row in described):
-        target = (
-            "BIGINT"
-            if kind in _WIDEN_TO_BIGINT
-            else "DOUBLE"
-            if kind in _WIDEN_TO_DOUBLE
-            else "VARCHAR"
-            if kind in _TO_TEXT
-            else None
-        )
+        target = _TARGET.get(kind)
         columns.append(
             f"CAST({quote(column)} AS {target}) AS {quote(column)}" if target else quote(column)
         )

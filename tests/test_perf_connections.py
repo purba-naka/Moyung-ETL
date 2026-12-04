@@ -60,7 +60,8 @@ def test_parse_cache_hits():
 
 def test_parser_connection_is_locked_down_and_data_less():
     with parser_con() as con:
-        assert con.execute("SELECT current_setting('enable_external_access')").fetchone()[0] is False
+        ext = con.execute("SELECT current_setting('enable_external_access')").fetchone()
+        assert ext[0] is False
         assert con.execute("SELECT current_setting('threads')").fetchone()[0] == 1
         assert con.execute("SELECT current_setting('memory_limit')").fetchone()[0].startswith("244")
         with pytest.raises(duckdb.Error):
@@ -182,3 +183,59 @@ def test_run_connection_spills_instead_of_failing(tmp_path, monkeypatch):
     ).fetchone()
     assert n == 3000000
     con.close()
+
+
+@pytest.mark.parametrize("fmt", ["csv", "parquet", "json", "jsonl"])
+def test_rebind_describe_equals_full_load(tmp_path, monkeypatch, fmt):
+    from moyung.rebind import rebind
+
+    rows = [{"a": i, "b": i / 3, "c": f"x{i}", "d": None if i % 2 else True} for i in range(50)]
+    f = tmp_path / f"t.{fmt}"
+    if fmt == "csv":
+        f.write_text("a,b,c,d\n" + "".join(f"{r['a']},{r['b']},{r['c']},{r['d'] or ''}\n"
+                                           for r in rows))
+    elif fmt == "parquet":
+        con = duckdb.connect()
+        con.execute("CREATE TABLE t(a INTEGER, b FLOAT, c VARCHAR, d BOOLEAN)")
+        con.executemany("INSERT INTO t VALUES (?,?,?,?)", [tuple(r.values()) for r in rows])
+        con.execute(f"COPY t TO '{f.as_posix()}' (FORMAT parquet)")
+    elif fmt == "json":
+        f.write_text(json.dumps(rows))
+    else:
+        f.write_text("\n".join(json.dumps(r) for r in rows))
+    spec = parse_spec(json.dumps({"sources": {"c": {"kind": fmt, "file_role": "c"}},
+                                  "outputs": {"o": {"input": "c", "format": "csv"}}}))
+    monkeypatch.setenv("MOYUNG_REBIND_DESCRIBE", "0")
+    old = rebind(spec, {"c": str(f)})
+    monkeypatch.setenv("MOYUNG_REBIND_DESCRIBE", "1")
+    new = rebind(spec, {"c": str(f)})
+    assert old.records() == new.records() and old.records()
+
+
+def test_rebind_describe_skips_the_table_load(tmp_path, monkeypatch):
+    from moyung import rebind as rb
+
+    f = tmp_path / "t.csv"
+    f.write_text("a\n1\n")
+    spec = parse_spec(json.dumps({"sources": {"c": {"kind": "csv", "file_role": "c"}},
+                                  "outputs": {"o": {"input": "c", "format": "csv"}}}))
+    loads = []
+    real = rb.read_table_file
+    monkeypatch.setattr(rb, "read_table_file", lambda *a, **k: (loads.append(1), real(*a, **k))[1])
+    monkeypatch.setenv("MOYUNG_REBIND_DESCRIBE", "1")
+    assert rb.rebind(spec, {"c": str(f)}).ok
+    assert loads == []
+
+
+def test_rebind_describe_same_errors(tmp_path, monkeypatch):
+    from moyung.rebind import rebind
+
+    f = tmp_path / "t.csv"
+    f.write_text("note;x\n" + "a,b,c\n1,2,3\n")
+    spec = parse_spec(json.dumps({"sources": {"c": {"kind": "csv", "file_role": "c"}},
+                                  "outputs": {"o": {"input": "c", "format": "csv"}}}))
+    msgs = []
+    for v in ("0", "1"):
+        monkeypatch.setenv("MOYUNG_REBIND_DESCRIBE", v)
+        msgs.append(rebind(spec, {"c": str(f)}).text())
+    assert msgs[0] == msgs[1]
