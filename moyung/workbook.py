@@ -181,6 +181,7 @@ class Workbook:
         self._texts: dict[str, dict[tuple[int, int], str]] = {}
         self._names_def: tuple[DefinedName, ...] | None = None
         self.memo: dict[str, Any] = {}
+        self.memo_lock = threading.Lock()
         self._paths: dict[str, str] | None = None
         self._opx: openpyxl.Workbook | None = None
 

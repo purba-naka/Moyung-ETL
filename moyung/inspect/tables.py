@@ -5,6 +5,7 @@ duckdb, `profile`, `sample` and `relate`, which `encode` must not import.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import UTC, datetime
 
 import duckdb
@@ -34,19 +35,56 @@ def _stamp() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+REGION_CACHE_SIZE = 8
+
+
+def _region_source(wb: Workbook, file_id: str, ref: str) -> Source:
+    from moyung.synth import source_from_region
+
+    return Source.model_validate(source_from_region(wb, file_id, ref, "profile"))
+
+
 def load_region(wb: Workbook, file_id: str, ref: str, con: duckdb.DuckDBPyConnection) -> str:
     """Read one detected table into `con` as it is when a pipeline reads it (same column names
     and types), and return the table name. Raises WorkbookError for a note or KPI block."""
     from moyung.nodes.source import locate_all, read_locations
-    from moyung.synth import source_from_region
 
     label, *_ = _region(wb, file_id, ref)
-    source = Source.model_validate(source_from_region(wb, file_id, ref, "profile"))
+    source = _region_source(wb, file_id, ref)
     try:
         read_locations(locate_all(wb, source), source, con, "profiled")
     except (NodeError, duckdb.Error) as e:
         raise WorkbookError(f"{label}: {str(e).splitlines()[0]}") from None
     return "profiled"
+
+
+def region_cursor(wb: Workbook, file_id: str, ref: str) -> duckdb.DuckDBPyConnection:
+    """A new connection to a database that holds the region as table `profiled`, read once
+    per workbook hash and source settings and kept for the last REGION_CACHE_SIZE regions.
+    Callers only read the table and close the cursor; it is safe to use from several threads."""
+    key = f"{wb.sha256}|{file_id}|{ref}|{_region_source(wb, file_id, ref).model_dump_json()}"
+    with wb.memo_lock:
+        cache: OrderedDict[str, duckdb.DuckDBPyConnection] = wb.memo.setdefault(
+            "region_dbs", OrderedDict()
+        )
+        if (base := cache.get(key)) is not None:
+            cache.move_to_end(key)
+            return base.cursor()
+    base = connect()
+    try:
+        load_region(wb, file_id, ref, base)
+    except BaseException:
+        base.close()
+        raise
+    with wb.memo_lock:
+        if (won := cache.get(key)) is not None:
+            base.close()
+            base = won
+        cache[key] = base
+        cache.move_to_end(key)
+        while len(cache) > REGION_CACHE_SIZE:
+            cache.popitem(last=False)
+        return base.cursor()
 
 
 def _side_label(f: Workbook | TableFile, file_id: str, ref: str) -> str:
@@ -101,10 +139,9 @@ def profile_table_file(tf: TableFile, file_id: str, offset: int, budget: int) ->
 
 def profile_full(wb: Workbook, file_id: str, ref: str, offset: int, budget: int) -> dict:
     label, _, region, _ = _region(wb, file_id, ref)
-    con = connect()
+    con = region_cursor(wb, file_id, ref)
     try:
-        table = load_region(wb, file_id, ref, con)
-        prof = profile_table(con, table)
+        prof = profile_table(con, "profiled")
     finally:
         con.close()
     head = (
@@ -161,9 +198,17 @@ def sample_data(
     else:
         name, _, region, _ = _region(wb, file_id, ref)
         label = f"{name} {_box(region.box)}"
-    con = connect(read_paths=[wb.path] if isinstance(wb, TableFile) else ())
+    if isinstance(wb, TableFile):
+        con = connect(read_paths=[wb.path])
+        try:
+            table = _load_side(wb, file_id, ref, con)
+        except BaseException:
+            con.close()
+            raise
+    else:
+        con = region_cursor(wb, file_id, ref)
+        table = "profiled"
     try:
-        table = _load_side(wb, file_id, ref, con)
         got = sample_table(con, table, strategy, n, seed, column or None, where or None)
     except NodeError as e:
         raise WorkbookError(str(e)) from None
