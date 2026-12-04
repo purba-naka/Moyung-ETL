@@ -30,12 +30,24 @@ def connects(monkeypatch):
 def _spec(steps: int):
     st, prev = [], "c"
     for i in range(steps):
-        st.append({"id": f"s{i}", "node": "filter", "inputs": [prev],
-                   "config": {"where": f"qty > {-10 - i}"}})
+        st.append(
+            {
+                "id": f"s{i}",
+                "node": "filter",
+                "inputs": [prev],
+                "config": {"where": f"qty > {-10 - i}"},
+            }
+        )
         prev = f"s{i}"
-    return parse_spec(json.dumps({
-        "sources": {"c": {"kind": "csv", "file_role": "c"}}, "steps": st,
-        "outputs": {"o": {"input": prev, "format": "csv"}}}))
+    return parse_spec(
+        json.dumps(
+            {
+                "sources": {"c": {"kind": "csv", "file_role": "c"}},
+                "steps": st,
+                "outputs": {"o": {"input": prev, "format": "csv"}},
+            }
+        )
+    )
 
 
 def test_validate_connections_do_not_grow_with_steps(tmp_path, connects):
@@ -126,10 +138,18 @@ def test_dropped_lines_reads_only_the_head(tmp_path, monkeypatch):
     assert len(seen) < 5  # not the whole 800 kB file in chunks of 64 kB
 
 
-@pytest.mark.parametrize("raw", [
-    b"", b"a\n", b"a\r\nb\r\nc\r\nd", b"\xff\xfe,x\n1\n2\n", b"x\n\n\n\nq\n\nr\n",
-    ("é" * 70000 + "\n1\n2\n3\n").encode(), b"a\rb\rc\r\n\nd\n",
-])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"a\n",
+        b"a\r\nb\r\nc\r\nd",
+        b"\xff\xfe,x\n1\n2\n",
+        b"x\n\n\n\nq\n\nr\n",
+        ("é" * 70000 + "\n1\n2\n3\n").encode(),
+        b"a\rb\rc\r\n\nd\n",
+    ],
+)
 @pytest.mark.parametrize("skip", [0, 1, 2, 5])
 def test_head_lines_equals_full_split(tmp_path, raw, skip):
     from moyung.nodes.source import _head_lines
@@ -192,8 +212,9 @@ def test_rebind_describe_equals_full_load(tmp_path, monkeypatch, fmt):
     rows = [{"a": i, "b": i / 3, "c": f"x{i}", "d": None if i % 2 else True} for i in range(50)]
     f = tmp_path / f"t.{fmt}"
     if fmt == "csv":
-        f.write_text("a,b,c,d\n" + "".join(f"{r['a']},{r['b']},{r['c']},{r['d'] or ''}\n"
-                                           for r in rows))
+        f.write_text(
+            "a,b,c,d\n" + "".join(f"{r['a']},{r['b']},{r['c']},{r['d'] or ''}\n" for r in rows)
+        )
     elif fmt == "parquet":
         con = duckdb.connect()
         con.execute("CREATE TABLE t(a INTEGER, b FLOAT, c VARCHAR, d BOOLEAN)")
@@ -203,8 +224,14 @@ def test_rebind_describe_equals_full_load(tmp_path, monkeypatch, fmt):
         f.write_text(json.dumps(rows))
     else:
         f.write_text("\n".join(json.dumps(r) for r in rows))
-    spec = parse_spec(json.dumps({"sources": {"c": {"kind": fmt, "file_role": "c"}},
-                                  "outputs": {"o": {"input": "c", "format": "csv"}}}))
+    spec = parse_spec(
+        json.dumps(
+            {
+                "sources": {"c": {"kind": fmt, "file_role": "c"}},
+                "outputs": {"o": {"input": "c", "format": "csv"}},
+            }
+        )
+    )
     monkeypatch.setenv("MOYUNG_REBIND_DESCRIBE", "0")
     old = rebind(spec, {"c": str(f)})
     monkeypatch.setenv("MOYUNG_REBIND_DESCRIBE", "1")
@@ -217,8 +244,14 @@ def test_rebind_describe_skips_the_table_load(tmp_path, monkeypatch):
 
     f = tmp_path / "t.csv"
     f.write_text("a\n1\n")
-    spec = parse_spec(json.dumps({"sources": {"c": {"kind": "csv", "file_role": "c"}},
-                                  "outputs": {"o": {"input": "c", "format": "csv"}}}))
+    spec = parse_spec(
+        json.dumps(
+            {
+                "sources": {"c": {"kind": "csv", "file_role": "c"}},
+                "outputs": {"o": {"input": "c", "format": "csv"}},
+            }
+        )
+    )
     loads = []
     real = rb.read_table_file
     monkeypatch.setattr(rb, "read_table_file", lambda *a, **k: (loads.append(1), real(*a, **k))[1])
@@ -232,8 +265,14 @@ def test_rebind_describe_same_errors(tmp_path, monkeypatch):
 
     f = tmp_path / "t.csv"
     f.write_text("note;x\n" + "a,b,c\n1,2,3\n")
-    spec = parse_spec(json.dumps({"sources": {"c": {"kind": "csv", "file_role": "c"}},
-                                  "outputs": {"o": {"input": "c", "format": "csv"}}}))
+    spec = parse_spec(
+        json.dumps(
+            {
+                "sources": {"c": {"kind": "csv", "file_role": "c"}},
+                "outputs": {"o": {"input": "c", "format": "csv"}},
+            }
+        )
+    )
     msgs = []
     for v in ("0", "1"):
         monkeypatch.setenv("MOYUNG_REBIND_DESCRIBE", v)
