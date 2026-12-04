@@ -12,7 +12,7 @@ from collections.abc import Callable
 
 import duckdb
 
-from moyung.nodes.base import Column, NodeError, Relation, Schema, connect, quote
+from moyung.nodes.base import Column, NodeError, Relation, Schema, parser_con, quote
 from moyung.nodes.sqlexpr import reason
 
 type MakeSql = Callable[[list[str]], str]
@@ -35,7 +35,7 @@ def apply(rels: list[Relation], make_sql: MakeSql) -> Relation:
 
 def shape(schemas: list[Schema], make_sql: MakeSql, who: str) -> Schema:
     """Output columns of the query over empty tables shaped like `schemas`; no data read."""
-    con = connect()
+    con = parser_con()
     names = [_fresh() for _ in schemas]
     try:
         for schema, name in zip(schemas, names, strict=True):
@@ -45,6 +45,8 @@ def shape(schemas: list[Schema], make_sql: MakeSql, who: str) -> Schema:
         return tuple(Column(n, str(t)) for n, t in zip(rel.columns, rel.types, strict=True))
     except duckdb.Error as e:
         raise NodeError(f"{who}: {reason(e)}") from None
+    finally:
+        con.close()
 
 
 def check_reserved(schema: Schema, who: str) -> None:

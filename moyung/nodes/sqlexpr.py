@@ -16,13 +16,14 @@ Three layers, each enough on its own for the cases it names:
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 from typing import Any
 
 import duckdb
 
-from moyung.nodes.base import Column, NodeError, Schema, connect, quote
+from moyung.nodes.base import Column, NodeError, Schema, parser_con, quote
 
 _MAX_LEN = 4000
 
@@ -80,13 +81,17 @@ def _macro_denies() -> frozenset[str]:
     itself so a macro added by an upgrade is covered without a list to keep."""
     global _MACROS
     if _MACROS is None:
-        rows = duckdb.connect().execute(
-            "SELECT DISTINCT lower(function_name) FROM duckdb_functions() "
-            "WHERE function_type IN ('macro', 'table_macro') "
-            "AND regexp_matches(lower(macro_definition), ?)",
-            [_MACRO_RISK],
-        )
-        _MACROS = frozenset(r[0] for r in rows.fetchall())
+        con = parser_con()
+        try:
+            rows = con.execute(
+                "SELECT DISTINCT lower(function_name) FROM duckdb_functions() "
+                "WHERE function_type IN ('macro', 'table_macro') "
+                "AND regexp_matches(lower(macro_definition), ?)",
+                [_MACRO_RISK],
+            ).fetchall()
+        finally:
+            con.close()
+        _MACROS = frozenset(r[0] for r in rows)
     return _MACROS
 
 
@@ -186,18 +191,31 @@ def _aggregates() -> frozenset[str]:
     """
     global _AGGREGATES
     if _AGGREGATES is None:
-        rows = duckdb.connect().execute(
-            "SELECT DISTINCT lower(function_name) FROM duckdb_functions() "
-            "WHERE function_type = 'aggregate'"
-        )
-        _AGGREGATES = frozenset(r[0] for r in rows.fetchall()) | {"count_star"}
+        con = parser_con()
+        try:
+            rows = con.execute(
+                "SELECT DISTINCT lower(function_name) FROM duckdb_functions() "
+                "WHERE function_type = 'aggregate'"
+            ).fetchall()
+        finally:
+            con.close()
+        _AGGREGATES = frozenset(r[0] for r in rows) | {"count_star"}
     return _AGGREGATES
 
 
 def _parse(expr: str, wrap: bool = True) -> dict:
-    con = duckdb.connect()
-    sql = f"SELECT ({expr}) AS __e" if wrap else f"SELECT {expr} AS __e"
-    raw = con.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()[0]
+    """The parse tree of `expr`. Cached, and callers only read it (they must not mutate it)."""
+    return _parse_cached(expr, wrap)
+
+
+@functools.lru_cache(maxsize=4096)
+def _parse_cached(expr: str, wrap: bool) -> dict:
+    con = parser_con()
+    try:
+        sql = f"SELECT ({expr}) AS __e" if wrap else f"SELECT {expr} AS __e"
+        raw = con.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()[0]
+    finally:
+        con.close()
     return json.loads(raw)
 
 
@@ -275,7 +293,11 @@ def check_type(name: str) -> str:
             "DATE, TIMESTAMP, BOOLEAN"
         )
     try:
-        return duckdb.connect().execute(f"SELECT typeof(try_cast(NULL AS {text}))").fetchone()[0]
+        con = parser_con()
+        try:
+            return con.execute(f"SELECT typeof(try_cast(NULL AS {text}))").fetchone()[0]
+        finally:
+            con.close()
     except duckdb.Error:
         raise NodeError(f"type {name!r} is not a duckdb type") from None
 
@@ -295,10 +317,12 @@ def bind(schema: Schema, select_list: str, who: str) -> Schema:
     as a NodeError that names `who`.
     """
     cols = ", ".join(f"{quote(c.name)} {c.type}" for c in schema)
-    con = connect()
+    con = parser_con()
     try:
         con.execute(f"CREATE TEMP TABLE __s ({cols})")
         rel = con.sql(f"SELECT {select_list} FROM __s")
         return tuple(Column(n, str(t)) for n, t in zip(rel.columns, rel.types, strict=True))
     except duckdb.Error as e:
         raise NodeError(f"{who}: {reason(e)}") from None
+    finally:
+        con.close()
