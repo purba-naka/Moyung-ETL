@@ -151,6 +151,10 @@ class Node:
     def __init__(self, config: Any) -> None:
         self.config = config
 
+    def facts(self, inputs: list[Schema], rows_in: int, rows_out: int) -> dict[str, int]:
+        """Numbers that explain this run of the node, for the report (default: none)."""
+        return {}
+
     def why_rows_change(self) -> str:
         """In a few words, why this node may return fewer (or more) rows than it read, for
         the run report. Empty when it never changes the number of rows."""

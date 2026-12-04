@@ -265,3 +265,41 @@ class TestSheets:
         spec = self._spec({"name": "Gone", "fallback_contains": ["a", "b"]})
         rep = run(spec, {"f": wb}, tmp_path / "out")
         assert rep.status == "failed" and "2 sheets hold" in rep.issues[0].message
+
+
+class TestStructuredNotices:
+    def test_rows_below_the_table_come_with_numbers_and_a_fix_that_works(self, tmp_path):
+        rows = [["A", "B"], [1, 2], [None] * 2, [None] * 2, [3, 4]]
+        rep, _ = _read(tmp_path, rows)
+        (n,) = [x for x in rep.notices if x.code == "source_rows_unread"]
+        assert (n.where, n.node) == ("sources.t", "t")
+        assert n.params == {"unread_rows": 1, "blank_gap": 2}
+        assert n.text in rep.warnings
+        fix = n.suggestion
+        assert fix is not None and fix.action == "set_region_end"
+        fixed, lines = _read(tmp_path, rows, end=str(fix.params["end"]))
+        assert _rows(fixed) == 4 and lines[-1] == "3,4"
+        assert not [x for x in fixed.notices if x.code == "source_rows_unread"]
+
+    def test_a_total_row_in_an_output_suggests_a_drop_rows_step_in_front_of_it(self, tmp_path):
+        rep, _ = _read(tmp_path, [["A", "B"], ["x", 2], ["y", 4], ["Total", 6]])
+        (n,) = [x for x in rep.notices if x.code == "output_total_label"]
+        assert (n.where, n.node) == ("outputs.o", "o")
+        assert n.params == {"rows": 1, "column": "A"}
+        assert n.suggestion is not None and n.suggestion.action == "add_drop_rows"
+        assert n.suggestion.params["input"] == "t" and n.suggestion.params["column"] == "A"
+        assert n.text in rep.warnings
+
+    def test_every_notice_text_is_also_a_warning_and_a_run_has_no_notice_without_one(
+        self, tmp_path
+    ):
+        rep, _ = _read(tmp_path, [["A", "B"], [1, 2], [3, 4]])
+        assert rep.notices == () and rep.warnings == ()
+        rep, _ = _read(tmp_path, [["A", "B"], [1, 2], [None] * 2, [None] * 2, [3, 4]])
+        assert {n.text for n in rep.notices} <= set(rep.warnings)
+
+    def test_the_history_line_counts_warnings_and_lost_columns(self, tmp_path):
+        rep, _ = _read(tmp_path, [["A", "B"], [1, 2], [None] * 2, [None] * 2, [3, 4]])
+        line = rep.summary("2026-12-02T00:00:00Z")
+        assert line.warnings == len(rep.warnings) >= 1
+        assert line.lost == (len(rep.verify.lost) if rep.verify else 0)

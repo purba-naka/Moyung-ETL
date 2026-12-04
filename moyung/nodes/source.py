@@ -176,7 +176,19 @@ def matching_sheets(wb: Workbook, source: Source) -> list[str]:
 
 
 def locate_all(wb: Workbook, source: Source) -> list[Location]:
-    """Find every table in workbook order, failing rather than dropping a bad sheet."""
+    """Find every table in workbook order, failing rather than dropping a bad sheet. Kept per
+    source settings in `wb.memo`: a workbook never changes under its hash."""
+    key = "locate_all:" + source.model_dump_json()
+    with wb.memo_lock:
+        hit = wb.memo.get(key)
+    if hit is None:
+        hit = _locate_all(wb, source)
+        with wb.memo_lock:
+            wb.memo[key] = hit
+    return list(hit)
+
+
+def _locate_all(wb: Workbook, source: Source) -> list[Location]:
     if source.sheet.name_regex is None:
         return [locate(wb, source)]
     pattern = source.sheet.name_regex
@@ -375,7 +387,7 @@ def read_location(
     last = loc.last
     rows = [g.row(r, left, right) for r in range(hdr[-1] + 1, last + 1)]
 
-    cols = [[row[i] for row in rows] for i in range(len(names))]
+    cols = [list(c) for c in zip(*rows, strict=True)][: len(names)] if rows else [[] for _ in names]
     types = [_type([v for v in col if v is not None]) for col in cols]
     cols = [
         [_as_text(v) for v in col] if t == "VARCHAR" else col
