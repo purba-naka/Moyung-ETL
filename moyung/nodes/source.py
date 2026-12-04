@@ -6,6 +6,7 @@ is an error that lists them. Judging shifted/drift/missing per source is `rebind
 
 from __future__ import annotations
 
+import codecs
 import csv
 import itertools
 import re
@@ -472,12 +473,30 @@ def duplicate_headers(tf: TableFile, source: Source, con: duckdb.DuckDBPyConnect
     )
 
 
+def _head_lines(path, skip: int) -> tuple[list[str], list[str]]:
+    """The first `skip` lines and the lines after them, reading only until two of the latter
+    are not blank (all `_refuse_dropped_lines` needs to know). Same split and decoding as
+    reading the whole file; a line that may be cut by the end of a chunk is never used."""
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    text, lines, eof = "", [], False
+    with path.open("rb") as f:
+        while not eof:
+            chunk = f.read(1 << 16)
+            eof = not chunk
+            text += decoder.decode(chunk, final=eof)
+            lines = text.splitlines()
+            if not eof:
+                lines = lines[:-1]
+            if len(lines) >= skip and sum(bool(x.strip()) for x in lines[skip:]) >= 2:
+                break
+    return lines[:skip], lines[skip:]
+
+
 def _refuse_dropped_lines(con: duckdb.DuckDBPyConnection, tf: TableFile, sniff: str) -> None:
     delimiter, skip = con.execute(f"SELECT Delimiter, SkipRows FROM {sniff}").fetchall()[0]
     if not skip:
         return
-    every = tf.path.read_bytes().decode("utf-8", errors="replace").splitlines()
-    lines, rest = every[:skip], every[skip:]
+    lines, rest = _head_lines(tf.path, skip)
     header_only = sum(bool(line.strip()) for line in rest) <= 1
     lost = [
         (i + 1, line)

@@ -103,3 +103,41 @@ def test_pool_can_be_switched_off(monkeypatch, connects):
     n = len(connects)
     parser_con().close()
     assert len(connects) == n + 1
+
+
+def test_dropped_lines_reads_only_the_head(tmp_path, monkeypatch):
+    from moyung.nodes import source
+
+    f = tmp_path / "big.csv"
+    f.write_text("note;x\n" + "a,b\n" * 200000, encoding="utf-8")
+    seen = []
+    real = f.__class__.open
+
+    def spy(self, *a, **k):
+        h = real(self, *a, **k)
+        orig = h.read
+        h.read = lambda n=-1: (seen.append(n), orig(n))[1]
+        return h
+
+    monkeypatch.setattr(f.__class__, "open", spy)
+    lines, rest = source._head_lines(f, 1)
+    assert lines == ["note;x"] and len(rest) >= 2
+    assert len(seen) < 5  # not the whole 800 kB file in chunks of 64 kB
+
+
+@pytest.mark.parametrize("raw", [
+    b"", b"a\n", b"a\r\nb\r\nc\r\nd", b"\xff\xfe,x\n1\n2\n", b"x\n\n\n\nq\n\nr\n",
+    ("é" * 70000 + "\n1\n2\n3\n").encode(), b"a\rb\rc\r\n\nd\n",
+])
+@pytest.mark.parametrize("skip", [0, 1, 2, 5])
+def test_head_lines_equals_full_split(tmp_path, raw, skip):
+    from moyung.nodes.source import _head_lines
+
+    f = tmp_path / "x.csv"
+    f.write_bytes(raw)
+    every = raw.decode("utf-8", errors="replace").splitlines()
+    lines, rest = _head_lines(f, skip)
+    assert lines == every[:skip]
+    assert (sum(bool(x.strip()) for x in rest) <= 1) == (
+        sum(bool(x.strip()) for x in every[skip:]) <= 1
+    )
