@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,7 +83,11 @@ def check_fits(value: str | int | float | bool, kind: str, message: str) -> str:
     except NodeError as e:
         raise NodeError(f"{message}: {e}") from None
     try:
-        (same,) = connect().execute(f"SELECT CAST({lit} AS {kind}) = {lit}").fetchone()
+        con = parser_con()
+        try:
+            (same,) = con.execute(f"SELECT CAST({lit} AS {kind}) = {lit}").fetchone()
+        finally:
+            con.close()
     except duckdb.Error:
         raise NodeError(message) from None
     if same is not True:
@@ -293,10 +299,20 @@ def infer(n: Node, inputs: list[Schema]) -> Schema:
 MEMORY_LIMIT = "4GB"
 
 
+def _env_memory_limit() -> str:
+    return os.environ.get("MOYUNG_MEMORY_LIMIT", "").strip() or MEMORY_LIMIT
+
+
+def _temp_dir() -> Path:
+    """Where a run connection may spill when it goes over its memory limit."""
+    env = os.environ.get("MOYUNG_TEMP_DIR", "").strip()
+    return Path(env) if env else Path.home() / ".moyung" / "duckdb-tmp"
+
+
 def connect(
     write_dir: Path | None = None,
     read_paths: Sequence[Path] = (),
-    memory_limit: str = MEMORY_LIMIT,
+    memory_limit: str | None = None,
 ) -> duckdb.DuckDBPyConnection:
     """A fresh in-memory duckdb that cannot touch files or the network.
 
@@ -308,11 +324,21 @@ def connect(
     `..` paths, siblings and a later SET are refused). Every relation of one run must come
     from the same connection.
 
-    `memory_limit` caps what one expression or join can take from the host; going over it is a
-    duckdb error, which a run reports as an issue.
+    `memory_limit` (default: env `MOYUNG_MEMORY_LIMIT`, else 4GB) caps what one expression or
+    join can take from the host; past it duckdb spills to `temp_directory` (env
+    `MOYUNG_TEMP_DIR`, else `~/.moyung/duckdb-tmp`) or reports an error. Env `MOYUNG_THREADS`
+    sets the worker threads.
     """
     con = duckdb.connect()
-    con.execute(f"SET memory_limit={sql_text(memory_limit)}")
+    con.execute(f"SET memory_limit={sql_text(memory_limit or _env_memory_limit())}")
+    if (threads := os.environ.get("MOYUNG_THREADS", "").strip()).isdigit() and int(threads) > 0:
+        con.execute(f"SET threads={int(threads)}")
+    try:
+        tmp = _temp_dir()
+        tmp.mkdir(parents=True, exist_ok=True)
+        con.execute(f"SET temp_directory={sql_text(tmp.resolve().as_posix())}")
+    except OSError:
+        pass  # keep duckdb's default spill location
     if write_dir is not None:
         path = write_dir.resolve().as_posix().replace("'", "''")
         con.execute(f"SET allowed_directories=['{path}']")
@@ -321,3 +347,31 @@ def connect(
         con.execute(f"SET allowed_paths=[{listed}]")
     con.execute("SET enable_external_access=false")
     return con
+
+
+PARSER_MEMORY_LIMIT = "256MB"
+_PARSER: duckdb.DuckDBPyConnection | None = None
+_PARSER_LOCK = threading.Lock()
+
+
+def parser_con() -> duckdb.DuckDBPyConnection:
+    """A private cursor on one shared, data-less duckdb for parsing, binding and type checks.
+
+    It never reads a file (external access off, configuration locked, one thread, small
+    memory limit), so one connection serves every call; a cursor has its own temp tables, so
+    callers cannot see each other's. Close the cursor when done. Run and inspect connections
+    are not shared: they touch data and carry per-run file permissions.
+    `MOYUNG_PARSER_POOL=0` gives a fresh `connect()` per call, as before.
+    """
+    global _PARSER
+    if os.environ.get("MOYUNG_PARSER_POOL") == "0":
+        return connect()
+    with _PARSER_LOCK:
+        if _PARSER is None:
+            con = duckdb.connect()
+            con.execute("SET threads=1")
+            con.execute(f"SET memory_limit={sql_text(PARSER_MEMORY_LIMIT)}")
+            con.execute("SET enable_external_access=false")
+            con.execute("SET lock_configuration=true")
+            _PARSER = con
+        return _PARSER.cursor()
